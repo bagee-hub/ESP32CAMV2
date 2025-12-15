@@ -159,6 +159,28 @@
             opacity: 0.9;
         }
 
+        .alert {
+            padding: 20px;
+            border-radius: 12px;
+            margin-bottom: 20px;
+            font-weight: 600;
+            text-align: center;
+            font-size: 18px;
+            animation: pulse 1s ease-in-out infinite;
+        }
+
+        .alert.human-detected {
+            background: #ff6b6b;
+            color: white;
+            border: 3px solid #ff5252;
+        }
+
+        .alert.no-human {
+            background: #51cf66;
+            color: white;
+            border: 3px solid #40c057;
+        }
+
         .camera-section {
             margin-top: 30px;
         }
@@ -186,6 +208,52 @@
             justify-content: center;
             color: #666;
             font-size: 18px;
+        }
+
+        .logs-section {
+            margin-top: 30px;
+            background: #1e1e1e;
+            border-radius: 12px;
+            padding: 20px;
+            max-height: 400px;
+            overflow-y: auto;
+        }
+
+        .logs-section h3 {
+            color: #fff;
+            margin-bottom: 15px;
+            font-size: 18px;
+        }
+
+        .log-entry {
+            font-family: 'Courier New', monospace;
+            font-size: 12px;
+            color: #00ff00;
+            margin-bottom: 5px;
+            word-wrap: break-word;
+        }
+
+        .log-timestamp {
+            color: #888;
+            margin-right: 10px;
+        }
+
+        .logs-section::-webkit-scrollbar {
+            width: 8px;
+        }
+
+        .logs-section::-webkit-scrollbar-track {
+            background: #2d2d2d;
+            border-radius: 4px;
+        }
+
+        .logs-section::-webkit-scrollbar-thumb {
+            background: #555;
+            border-radius: 4px;
+        }
+
+        .logs-section::-webkit-scrollbar-thumb:hover {
+            background: #777;
         }
 
         .timestamp {
@@ -240,6 +308,11 @@
                 <div><strong>📊 Packets Received:</strong> <span id="packet-count">0</span></div>
             </div>
 
+            <!-- Human Detection Alert -->
+            <div id="human-alert" class="alert no-human" style="display: none;">
+                👤 No Human Detected
+            </div>
+
             <!-- Sensor Data -->
             <div class="sensor-data">
                 <div class="sensor-card">
@@ -252,6 +325,23 @@
                     <div class="value" id="connection-status">⚪</div>
                     <div class="unit">state</div>
                 </div>
+            </div>
+
+            <!-- Camera Section -->
+            <div class="camera-section">
+                <h3 style="margin-bottom: 15px; color: #333;">📷 Live Camera Feed</h3>
+                <div class="camera-container">
+                    <img id="camera-image" src="" alt="Camera feed" style="display: none;" onerror="handleImageError()">
+                    <div id="camera-placeholder" class="camera-placeholder">📷 Waiting for camera data...</div>
+                </div>
+                <div class="timestamp" id="camera-timestamp">Last updated: Never</div>
+                <button class="btn btn-primary" onclick="refreshCamera()" style="margin-top: 10px;">🔄 Refresh Camera</button>
+            </div>
+
+            <!-- Logs Section -->
+            <div class="logs-section">
+                <h3>📝 System Logs (Live Tail)</h3>
+                <div id="logs-container"></div>
             </div>
 
             <!-- Instructions Section -->
@@ -273,6 +363,8 @@
         let packetCount = 0;
         let reconnectAttempts = 0;
         const MAX_RECONNECT_ATTEMPTS = 5;
+        let currentESP32IP = null;
+        const MAX_LOG_ENTRIES = 100;
 
         function connectToBridge() {
             const wsServer = document.getElementById('ws-server').value;
@@ -299,10 +391,15 @@
                 
                 ws.onmessage = (event) => {
                     try {
-                        const data = JSON.parse(event.data);
-                        updateSensorData(data);
-                        packetCount++;
-                        document.getElementById('packet-count').textContent = packetCount;
+                        const message = JSON.parse(event.data);
+                        
+                        if (message.type === 'sensor') {
+                            updateSensorData(message.data);
+                            packetCount++;
+                            document.getElementById('packet-count').textContent = packetCount;
+                        } else if (message.type === 'log') {
+                            addLogEntry(message.data);
+                        }
                     } catch (error) {
                         console.error('Error parsing message:', error);
                     }
@@ -349,13 +446,32 @@
 
         function updateSensorData(data) {
             // Update distance
-            if (data.distance !== undefined) {
-                document.getElementById('distance').textContent = data.distance.toFixed(2);
+            if (data.distance !== undefined && data.distance !== null) {
+                const distance = data.distance;
+                document.getElementById('distance').textContent = distance.toFixed(2);
+                
+                // Human detection logic (> 2 meters = human detected)
+                const alertDiv = document.getElementById('human-alert');
+                alertDiv.style.display = 'block';
+                
+                if (distance > 2) {
+                    alertDiv.className = 'alert human-detected';
+                    alertDiv.innerHTML = '🚨 HUMAN DETECTED! Distance: ' + distance.toFixed(2) + 'm';
+                } else {
+                    alertDiv.className = 'alert no-human';
+                    alertDiv.innerHTML = '✅ No Human Detected - Distance: ' + distance.toFixed(2) + 'm';
+                }
             }
             
-            // Update ESP32 IP
-            if (data.esp32_ip) {
+            // Update ESP32 IP and load camera
+            if (data.ip) {
+                currentESP32IP = data.ip;
+                document.getElementById('esp32-ip-display').textContent = data.ip;
+                loadCameraImage(data.ip);
+            } else if (data.esp32_ip) {
+                currentESP32IP = data.esp32_ip;
                 document.getElementById('esp32-ip-display').textContent = data.esp32_ip;
+                loadCameraImage(data.esp32_ip);
             }
             
             // Update timestamp
@@ -364,6 +480,76 @@
                 document.getElementById('last-update').textContent = time;
             }
         }
+
+        function loadCameraImage(ip) {
+            if (!ip) return;
+            
+            const img = document.getElementById('camera-image');
+            const placeholder = document.getElementById('camera-placeholder');
+            const timestamp = document.getElementById('camera-timestamp');
+            
+            // Add timestamp to prevent caching
+            const imageUrl = `http://${ip}/capture?t=${Date.now()}`;
+            
+            img.src = imageUrl;
+            img.style.display = 'block';
+            placeholder.style.display = 'none';
+            
+            const now = new Date().toLocaleTimeString();
+            timestamp.textContent = `Last updated: ${now}`;
+        }
+
+        function handleImageError() {
+            const img = document.getElementById('camera-image');
+            const placeholder = document.getElementById('camera-placeholder');
+            
+            img.style.display = 'none';
+            placeholder.style.display = 'flex';
+            placeholder.textContent = '❌ Camera unavailable';
+        }
+
+        function refreshCamera() {
+            if (currentESP32IP) {
+                loadCameraImage(currentESP32IP);
+            } else {
+                alert('No ESP32 IP available yet. Wait for sensor data.');
+            }
+        }
+
+        function addLogEntry(logData) {
+            const logsContainer = document.getElementById('logs-container');
+            const logEntry = document.createElement('div');
+            logEntry.className = 'log-entry';
+            
+            const time = new Date(logData.timestamp).toLocaleTimeString();
+            const message = logData.message.trim();
+            
+            logEntry.innerHTML = `<span class="log-timestamp">[${time}]</span>${escapeHtml(message)}`;
+            
+            logsContainer.appendChild(logEntry);
+            
+            // Keep only last MAX_LOG_ENTRIES
+            while (logsContainer.children.length > MAX_LOG_ENTRIES) {
+                logsContainer.removeChild(logsContainer.firstChild);
+            }
+            
+            // Auto-scroll to bottom
+            logsContainer.parentElement.scrollTop = logsContainer.parentElement.scrollHeight;
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        // Auto-refresh camera every 5 seconds if human detected
+        setInterval(() => {
+            const alertDiv = document.getElementById('human-alert');
+            if (alertDiv && alertDiv.className.includes('human-detected') && currentESP32IP) {
+                loadCameraImage(currentESP32IP);
+            }
+        }, 5000);
 
         // Cleanup on page unload
         window.addEventListener('beforeunload', () => {

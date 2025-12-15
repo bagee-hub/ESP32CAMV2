@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Dual UDP Listener for ESP32 devices
+Triple UDP Listener for ESP32 devices
 - Port 12345: RD-03E Sensor data (distance + IP)
 - Port 12346: ESP32-CAM IP announcements
+- Port 13131: ESP32-CAM Serial logs
 """
 
 import socket
@@ -36,25 +37,29 @@ def listen_on_port(port, device_name):
 
 def main():
     print("=" * 60)
-    print("Dual UDP Listener for ESP32 Devices")
+    print("Triple UDP Listener for ESP32 Devices")
     print("=" * 60)
     print("Port 12345: RD-03E Sensor (distance + IP)")
     print("Port 12346: ESP32-CAM (IP announcements)")
+    print("Port 13131: ESP32-CAM Serial Logs")
     print("=" * 60)
     print("\nPress Ctrl+C to stop\n")
     
-    # Create threads for both ports
+    # Create threads for all three ports
     sensor_thread = threading.Thread(target=listen_on_port, args=(12345, "SENSOR"), daemon=True)
     camera_thread = threading.Thread(target=listen_on_port, args=(12346, "CAMERA"), daemon=True)
+    logs_thread = threading.Thread(target=listen_on_port, args=(13131, "LOGS"), daemon=True)
     
-    # Start both listeners
+    # Start all listeners
     sensor_thread.start()
     camera_thread.start()
+    logs_thread.start()
     
     try:
         # Keep main thread alive
         sensor_thread.join()
         camera_thread.join()
+        logs_thread.join()
     except KeyboardInterrupt:
         print("\n\nStopping UDP listeners...")
         print("Goodbye!")
