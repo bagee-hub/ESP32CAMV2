@@ -17,17 +17,34 @@
 #include "esp_camera.h"
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <WebServer.h>
+#include <Preferences.h>
 
 // ===== WiFi Configuration =====
-const char* ssid = "FIFI";        // Replace with your WiFi network name
-const char* password = "12345678"; // Replace with your WiFi password
+const char* ap_ssid = "ESP32CAM-Setup";     // AP name
+const char* ap_password = "12345678";       // AP password
+
+// Stored WiFi credentials
+String stored_ssid = "";
+String stored_password = "";
+
+// WiFi mode state
+enum WiFiMode {
+  MODE_AP,           // Access Point mode for provisioning
+  MODE_CONNECTING,   // Attempting to connect to stored credentials
+  MODE_CONNECTED     // Successfully connected to WiFi
+};
+WiFiMode currentMode = MODE_AP;
+Preferences preferences;
 
 // ===== UDP Configuration =====
 WiFiUDP udp;
 WiFiUDP udpLog;  // Separate UDP instance for logging
+WiFiUDP udpCredentials;  // UDP instance for receiving credentials from app
 IPAddress broadcastIP(255, 255, 255, 255);  // Broadcast to all devices on network
 const int udpPort = 12345;
 const int udpLogPort = 13131;  // Port for serial log broadcasting
+const int udpCredPort = 12346;  // Port for receiving WiFi credentials from app
 unsigned long lastCaptureRequestTime = 0;
 unsigned long lastUdpSendTime = 0;
 const unsigned long captureTimeout = 5000;  // 5 seconds - if no capture request, start broadcasting
@@ -64,7 +81,7 @@ uint8_t currentGesture = 0x00; // Track current gesture
 bool sensorDataValid = false; // Flag to indicate if we have valid sensor data
 
 // ===== HTTP Server =====
-WiFiServer server(80);
+WebServer server(80);
 
 // ===== Custom Logging Functions =====
 // These functions send logs ONLY via UDP to avoid interfering with sensor data on Serial
@@ -101,55 +118,50 @@ void logPrintf(const char* format, ...) {
 }
 
 void setup() {
-  // Initialize Serial for RD-03E sensor at 256000 baud
-  // Using UART0 (GPIO3 RX, GPIO1 TX)
-  // Note: Debug output disabled to prevent interference with sensor data
-  // All logs will be sent via UDP after WiFi connects
   Serial.begin(256000);
-  //Serial.println("starting serial");
   delay(1000);
 
-  // Initialize camera (no logging to avoid Serial interference)
   if (!initCamera()) {
     delay(5000);
     ESP.restart();
   }
 
-  // Connect to WiFi
-  connectToWiFi();
-    //Serial.println("connecting to ifi");
-
-  // Start HTTP server for camera frames
+  preferences.begin("wifi-creds", false);
+  stored_ssid = preferences.getString("ssid", "");
+  stored_password = preferences.getString("password", "");
+  
+  if (stored_ssid.length() > 0) {
+    currentMode = MODE_CONNECTING;
+    connectToStoredWiFi();
+  } else {
+    startAPMode();
+  }
+  
+  setupWebServer();
   server.begin();
-  logPrintln("HTTP server started");
-  logPrint("Camera URL: http://");
-  logPrint(WiFi.localIP().toString().c_str());
-  logPrintln("/");
-  logPrintln("RD-03E sensor initialized on UART0 (GPIO3 RX, GPIO1 TX)");
-  logPrintln("========================================\n");
 }
 
 void loop() {
-  /*
-if (WiFi.status() != WL_CONNECTED) {
-     logPrintln("wifi not connected,connecting");
-        connectToWiFi();
-    }   
-    */
-  // Read sensor data from UART0
+  server.handleClient();
+  
+  if (currentMode == MODE_AP) {
+    handleCredentialsFromApp();
+  }
+  
   readSensorData();
   
-  // Handle HTTP requests for camera frames
-  handleCameraRequests();
-  
-  // Send UDP broadcast every 2 seconds
-  // - Active mode (receiving captures): send only sensor data
-  // - Idle mode (no captures for 5s): send sensor data + IP
-  if (millis() - lastUdpSendTime >= udpSendInterval) {
-    unsigned long timeSinceLastCapture = millis() - lastCaptureRequestTime;
-    bool isIdle = (timeSinceLastCapture >= captureTimeout);
-    sendDataViaUDP(isIdle);
-    lastUdpSendTime = millis();
+  if (currentMode == MODE_CONNECTED) {
+    if (WiFi.status() != WL_CONNECTED) {
+      logPrintln("WiFi disconnected, restarting AP mode");
+      startAPMode();
+    } else {
+      if (millis() - lastUdpSendTime >= udpSendInterval) {
+        unsigned long timeSinceLastCapture = millis() - lastCaptureRequestTime;
+        bool isIdle = (timeSinceLastCapture >= captureTimeout);
+        sendDataViaUDP(isIdle);
+        lastUdpSendTime = millis();
+      }
+    }
   }
 }
 
@@ -203,11 +215,62 @@ bool initCamera() {
   return true;
 }
 
-// ===== WiFi Connection =====
-void connectToWiFi() {
-      //Serial.println("Start connect to wifi");
+// ===== Start AP Mode =====
+void startAPMode() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ap_ssid, ap_password);
+  currentMode = MODE_AP;
+  wifiConnected = false;
+  
+  IPAddress IP = WiFi.softAPIP();
+  
+  udpCredentials.begin(udpCredPort);
+}
+
+// ===== Handle Credentials from App via UDP =====
+void handleCredentialsFromApp() {
+  int packetSize = udpCredentials.parsePacket();
+  if (packetSize) {
+    char incomingPacket[256];
+    int len = udpCredentials.read(incomingPacket, 255);
+    if (len > 0) {
+      incomingPacket[len] = 0;
+    }
+    
+    String packet = String(incomingPacket);
+    
+    int ssidStart = packet.indexOf("ssid:");
+    int passStart = packet.indexOf("pass:");
+    
+    if (ssidStart != -1 && passStart != -1) {
+      ssidStart += 5;
+      String receivedSSID = packet.substring(ssidStart, passStart);
+      receivedSSID.trim();
+      
+      passStart += 5;
+      String receivedPassword = packet.substring(passStart);
+      receivedPassword.trim();
+      
+      if (receivedSSID.length() > 0) {
+        stored_ssid = receivedSSID;
+        stored_password = receivedPassword;
+        
+        preferences.putString("ssid", stored_ssid);
+        preferences.putString("password", stored_password);
+        
+        udpCredentials.stop();
+        
+        delay(1000);
+        ESP.restart();
+      }
+    }
+  }
+}
+
+// ===== Connect to Stored WiFi =====
+void connectToStoredWiFi() {
   WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
+  WiFi.begin(stored_ssid.c_str(), stored_password.c_str());
 
   int attempts = 0;
   while (WiFi.status() != WL_CONNECTED && attempts < 20) {
@@ -216,9 +279,9 @@ void connectToWiFi() {
   }
 
   if (WiFi.status() == WL_CONNECTED) {
-        //Serial.println("Wifi connected");
-    wifiConnected = true;  // Enable UDP logging
-    delay(100); // Small delay to ensure WiFi is stable
+    currentMode = MODE_CONNECTED;
+    wifiConnected = true;
+    delay(100);
     logPrintln("\nWiFi connected!");
     logPrint("IP Address: ");
     logPrintln(WiFi.localIP().toString().c_str());
@@ -229,9 +292,66 @@ void connectToWiFi() {
     logPrint("Logging UDP to port: ");
     logPrintf("%d\n", udpLogPort);
   } else {
-    ESP.restart();
+    startAPMode();
   }
-     // Serial.println("end copnnect to wifi");
+}
+
+// ===== Setup Web Server =====
+void setupWebServer() {
+  server.on("/", HTTP_GET, []() {
+    if (currentMode == MODE_AP) {
+      String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'>";
+      html += "<style>body{font-family:Arial;padding:20px;max-width:400px;margin:auto;}";
+      html += "input{width:100%;padding:10px;margin:10px 0;box-sizing:border-box;}";
+      html += "button{width:100%;padding:15px;background:#4CAF50;color:white;border:none;cursor:pointer;}";
+      html += "button:hover{background:#45a049;}</style></head><body>";
+      html += "<h2>ESP32-CAM WiFi Setup</h2>";
+      html += "<form action='/connect' method='POST'>";
+      html += "<label>WiFi SSID:</label><input type='text' name='ssid' required>";
+      html += "<label>Password:</label><input type='password' name='password' required>";
+      html += "<button type='submit'>Connect</button></form></body></html>";
+      server.send(200, "text/html", html);
+    } else {
+      server.send(200, "text/plain", "ESP32-CAM is connected to WiFi");
+    }
+  });
+
+  server.on("/connect", HTTP_POST, []() {
+    if (server.hasArg("ssid") && server.hasArg("password")) {
+      stored_ssid = server.arg("ssid");
+      stored_password = server.arg("password");
+      
+      preferences.putString("ssid", stored_ssid);
+      preferences.putString("password", stored_password);
+      
+      String html = "<!DOCTYPE html><html><head><meta http-equiv='refresh' content='10;url=/'>";
+      html += "<style>body{font-family:Arial;padding:20px;text-align:center;}</style></head><body>";
+      html += "<h2>Connecting to WiFi...</h2><p>Please wait while the device connects to your network.</p>";
+      html += "<p>The device will restart in AP mode if connection fails.</p></body></html>";
+      server.send(200, "text/html", html);
+      
+      delay(2000);
+      ESP.restart();
+    } else {
+      server.send(400, "text/plain", "Missing SSID or Password");
+    }
+  });
+
+  server.on("/capture", HTTP_GET, []() {
+    if (currentMode == MODE_CONNECTED) {
+      lastCaptureRequestTime = millis();
+      sendCameraFrameWeb();
+    } else {
+      server.send(503, "text/plain", "Camera not available in AP mode");
+    }
+  });
+  
+  server.on("/reset", HTTP_GET, []() {
+    preferences.clear();
+    server.send(200, "text/plain", "WiFi credentials cleared. Restarting...");
+    delay(2000);
+    ESP.restart();
+  });
 }
 
 // ===== Read RD-03E Sensor Data =====
@@ -239,7 +359,10 @@ void readSensorData() {
   // Check for data from Serial (UART0)
   while (Serial.available()) {
     RX_temp = Serial.read(); // Read a byte from Serial
-    RX_BUF[RX_count++] = RX_temp; // Store it in the buffer
+    
+    if (RX_count < sizeof(RX_BUF)) {  // Check FIRST
+      RX_BUF[RX_count++] = RX_temp;  // Only write if safe
+    }
 
     // Check if we have a valid packet (minimum 5 bytes needed)
     if (RX_count >= 5) {
@@ -270,70 +393,17 @@ void readSensorData() {
   }
 }
 
-// ===== Handle Camera HTTP Requests =====
-void handleCameraRequests() {
-  WiFiClient client = server.available();
-  
-  if (client) {
-    String currentLine = "";
-    String request = "";
-    
-    while (client.connected()) {
-      if (client.available()) {
-        char c = client.read();
-        request += c;
-        
-        if (c == '\n') {
-          if (currentLine.length() == 0) {
-            // Parse request
-            if (request.indexOf("GET / ") >= 0 || request.indexOf("GET /capture") >= 0) {
-              // Capture and send single frame
-              lastCaptureRequestTime = millis(); // Update last capture time
-              sendCameraFrame(client);
-            } else {
-              // 404 Not Found
-              client.println("HTTP/1.1 404 Not Found");
-              client.println("Content-Type: text/html");
-              client.println("Connection: close");
-              client.println();
-              client.println("<!DOCTYPE HTML><html><body><h1>404 Not Found</h1></body></html>");
-            }
-            break;
-          } else {
-            currentLine = "";
-          }
-        } else if (c != '\r') {
-          currentLine += c;
-        }
-      }
-    }
-    
-    delay(1);
-    client.stop();
-  }
-}
-
-// ===== Send Single Camera Frame =====
-void sendCameraFrame(WiFiClient &client) {
+// ===== Send Single Camera Frame via WebServer =====
+void sendCameraFrameWeb() {
   camera_fb_t * fb = esp_camera_fb_get();
   
   if (!fb) {
-    client.println("HTTP/1.1 500 Internal Server Error");
-    client.println("Content-Type: text/plain");
-    client.println("Connection: close");
-    client.println();
-    client.println("Camera capture failed");
+    server.send(500, "text/plain", "Camera capture failed");
     return;
   }
 
-  client.println("HTTP/1.1 200 OK");
-  client.println("Content-Type: image/jpeg");
-  client.println("Content-Disposition: inline; filename=capture.jpg");
-  client.printf("Content-Length: %d\r\n", fb->len);
-  client.println("Connection: close");
-  client.println();
-  
-  client.write(fb->buf, fb->len);
+  server.sendHeader("Content-Disposition", "inline; filename=capture.jpg");
+  server.send_P(200, "image/jpeg", (const char *)fb->buf, fb->len);
   
   esp_camera_fb_return(fb);
 }
